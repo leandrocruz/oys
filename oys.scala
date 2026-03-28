@@ -17,10 +17,12 @@ object domain {
   import File.*
 
   case class GlobalConfig(quiet: Boolean)
-  
+
+  case class BuildConfig(image: Option[String] = None)
+
   case class Modules(inclusions: Seq[String], exclusions: Seq[String])
 
-  case class LocalConfig(name: String, root: String, modules: Modules) {
+  case class LocalConfig(name: String, root: String, modules: Modules, build: Option[BuildConfig] = None) {
     def roots: Task[Seq[File]] = {
       ZIO.attempt {
         val exclusions = modules.exclusions.map(resolve)
@@ -371,6 +373,88 @@ object project {
   }
 }
 
+object docker {
+
+  import domain.*
+  import mainargs.*
+  import better.files.*
+  import File.*
+  import scala.util.{Try, Success, Failure}
+
+  @main("docker options")
+  case class DockerOptions(
+    @arg(doc = "build docker image from build/Dockerfile")
+    build: Flag,
+
+    @arg(doc = "print debug information")
+    debug: Flag
+  )
+
+  case class DockerCommand(options: DockerOptions) extends Command {
+
+    override def execute(global: GlobalConfig, local: LocalConfig): Task[String] = {
+
+      def buildImage: Task[String] = {
+
+        val dir        = File(".")
+        val dockerfile = dir / "build" / "Dockerfile"
+
+        def imageName: String = {
+          local.build.flatMap(_.image).getOrElse(dir.name)
+        }
+
+        def readVersion: Task[String] = {
+          val buildSbt = dir / "build.sbt"
+          for {
+            content <- ZIO.attempt(buildSbt.contentAsString)
+            version <- ZIO.fromOption {
+                         """version\s*:=\s*"([^"]+)"""".r
+                           .findFirstMatchIn(content)
+                           .map(_.group(1))
+                       }.orElseFail(new Exception("Could not parse version from build.sbt"))
+          } yield version
+        }
+
+        def resolveTag: Task[String] = {
+          for {
+            branch <- git.runCommand(options.debug.value)(dir, "git rev-parse --abbrev-ref HEAD").map(_.trim())
+            tag    <- branch match {
+                        case b if b.startsWith("release/") => ZIO.succeed(b.stripPrefix("release/"))
+                        case b if b.startsWith("hotfix/")  => ZIO.succeed(b.stripPrefix("hotfix/"))
+                        case b =>
+                          for {
+                            version <- readVersion
+                            hash    <- git.runCommand(options.debug.value)(dir, "git rev-parse --short HEAD").map(_.trim())
+                          } yield s"$version-$b-$hash"
+                      }
+          } yield tag
+        }
+
+        def runBuild(image: String, tag: String): Task[String] = {
+          val buildDir = dir / "build"
+          val cmd      = s"docker build -t $image:$tag ."
+          if (options.debug.value) println(s"Running: $cmd (from ${buildDir.canonicalPath})")
+          git.runCommand(options.debug.value)(buildDir, cmd)
+        }
+
+        if (!dockerfile.exists) {
+          ZIO.succeed(s"No build/Dockerfile found in ${dir.canonicalPath}. Skipping.")
+        } else {
+          for {
+            image  <- ZIO.succeed(imageName)
+            tag    <- resolveTag
+            _      <- ZIO.attempt(println(s"Building ${BOLD}$image:$tag${RESET} from ${dir.canonicalPath}/build/Dockerfile"))
+            result <- runBuild(image, tag)
+          } yield s"Successfully built ${BOLD}$image:$tag${RESET}"
+        }
+      }
+
+      if (options.build.value) buildImage
+      else ZIO.fail(new Exception("Please specify an action"))
+    }
+  }
+}
+
 object cfg {
 
   import domain.*
@@ -427,6 +511,7 @@ object app {
   import domain.*
   import project.*
   import git.*
+  import docker.*
   import mainargs.*
   import zio.Console.*
 
@@ -452,9 +537,14 @@ object app {
           cfg <- ZIO.attempt(ParserForClass[GitOptions].constructOrThrow(args))
         } yield GitCommand(cfg)
 
+        def docker = for {
+          cfg <- ZIO.attempt(ParserForClass[DockerOptions].constructOrThrow(args))
+        } yield DockerCommand(cfg)
+
         name match {
           case "project" => project
           case "git"     => git
+          case "docker"  => docker
           case _         => ZIO.fail(new Exception(s"Unknown command '$name'"))
         }
       }
