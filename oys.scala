@@ -1,10 +1,10 @@
 //> using scala "3.3.3"
 //> using dep "com.github.pathikrit::better-files:3.9.2"
-//> using dep "dev.zio::zio:2.0.13" 
+//> using dep "dev.zio::zio:2.1.27"
 //> using dep "com.lihaoyi::mainargs:0.5.0"
-//> using dep "dev.zio::zio-config:4.0.0-RC16"
-//> using dep "dev.zio::zio-config-typesafe:4.0.0-RC16"
-//> using dep "dev.zio::zio-config-magnolia:4.0.0-RC16"
+//> using dep "dev.zio::zio-config:4.0.8"
+//> using dep "dev.zio::zio-config-typesafe:4.0.8"
+//> using dep "dev.zio::zio-config-magnolia:4.0.8"
 //> using dep "org.eclipse.jgit:org.eclipse.jgit:6.5.0.202303070854-r"
 //> using options "-Wconf:msg=match may not be exhaustive:e"
 
@@ -19,7 +19,10 @@ object domain {
 
   case class GlobalConfig(quiet: Boolean)
 
-  case class BuildConfig(image: Option[String] = None)
+  case class BuildConfig (
+    image    : Option[String] = None,
+    registry : Option[String] = None
+  )
 
   case class Modules(inclusions: Seq[String] = Seq.empty, exclusions: Seq[String] = Seq.empty)
 
@@ -392,78 +395,144 @@ object docker {
   import mainargs.*
   import better.files.*
   import File.*
+  import sys.process.*
   import scala.util.{Try, Success, Failure}
 
+  enum DockerAction {
+    case Build, Tag, Push
+  }
+
+  object DockerAction {
+    def parse(name: String): Option[DockerAction] = values.find(_.toString.equalsIgnoreCase(name))
+  }
+
   @main("docker options")
-  case class DockerOptions(
-    @arg(doc = "build docker image from build/Dockerfile")
-    build: Flag,
+  case class DockerOptions (
+    @arg(doc = "build docker image from build/Dockerfile (same as 'oys docker build')")
+    build     : Flag,
 
     @arg(doc = "print debug information")
-    debug: Flag
+    debug     : Flag,
+
+    @arg(doc = "print the docker commands instead of running them")
+    `dry-run` : Flag,
+
+    @arg(doc = "registry to tag/push to, overriding build.registry from .oys")
+    registry  : Option[String],
+
+    @arg(doc = "tag to use with this module's image (e.g. v0.0.1) instead of the one derived from branch and build.sbt")
+    tag       : Option[String],
+
+    @arg(doc = "image to tag/push (e.g. presto-api:v1.2.0), also accepted right after the action. Defaults to the image 'oys docker build' produces")
+    ref       : Option[String]
   )
 
-  case class DockerCommand(options: DockerOptions) extends Command {
+  /** Pure naming rules, kept apart from the effects so they can be tested */
+  object Naming {
+
+    def tagFor(branch: String, version: => Option[String], hash: => String): Either[String, String] = {
+      branch match
+        case b if b.startsWith("release/") => Right(b.stripPrefix("release/"))
+        case b if b.startsWith("hotfix/")  => Right(b.stripPrefix("hotfix/"))
+        case b                             => version.toRight("Could not parse version from build.sbt").map(v => s"$v-$b-$hash")
+    }
+
+    def versionFrom(buildSbt: String): Option[String] = {
+      """version\s*:=\s*"([^"]+)"""".r.findFirstMatchIn(buildSbt).map(_.group(1))
+    }
+
+    /** The build.sbt closest to dir, without leaving the project root (sbt multi-module builds keep it at the root) */
+    def buildSbt(dir: File, root: File): Option[File] = {
+      val sbt = dir / "build.sbt"
+      if      (sbt.isRegularFile)                   Some(sbt)
+      else if (dir == root || !dir.isChildOf(root)) None
+      else                                          dir.parentOption.flatMap(buildSbt(_, root))
+    }
+
+    /** 'presto-api:v1' + 'us.gcr.io/oystr-cloud-test' -> 'us.gcr.io/oystr-cloud-test/presto-api:v1' */
+    def remote(ref: String, registry: String): String = s"${registry.stripSuffix("/")}/$ref"
+  }
+
+  case class DockerCommand(action: DockerAction, options: DockerOptions) extends Command {
+
+    private val dir   = File(".")
+    private val debug = options.debug.value
+    private val dry   = options.`dry-run`.value
+
+    private def run(cmd: String): Task[String] = git.runCommand(debug)(dir, cmd).map(_.trim())
+
+    /** Runs docker with the terminal attached, so long pushes show their progress */
+    private def docker(args: String*): Task[Unit] = {
+      val cmd = ("docker" +: args).mkString(" ")
+      if(dry) printLine(cmd)
+      else
+        for
+          _    <- ZIO.when(debug)(printLine(s"Running: $cmd"))
+          code <- ZIO.attemptBlocking(Process("docker" +: args, dir.toJava).!)
+          _    <- ZIO.when(code != 0)(ZIO.fail(new Exception(s"'$cmd' failed with exit code $code")))
+        yield ()
+    }
+
+    private def imageName(local: LocalConfig): String = local.build.flatMap(_.image).getOrElse(dir.name)
+
+    private def resolveTag(local: LocalConfig): Task[String] = {
+      for
+        branch  <- run("git rev-parse --abbrev-ref HEAD")
+        hash    <- run("git rev-parse --short HEAD")
+        version  = Naming.buildSbt(dir, File(local.root)).flatMap(sbt => Naming.versionFrom(sbt.contentAsString))
+        tag     <- ZIO.fromEither(Naming.tagFor(branch, version, hash)).mapError(new Exception(_))
+      yield tag
+    }
+
+    /** The image given on the command line, or this module's image with --tag or the tag 'oys docker build' would use */
+    private def localRef(local: LocalConfig): Task[String] = {
+      (options.ref, options.tag) match
+        case (Some(_)  , Some(_))   => ZIO.fail(new Exception("Use either an image (e.g. presto-api:v1) or --tag, not both"))
+        case (Some(ref), None)      => ZIO.succeed(ref)
+        case (None     , Some(tag)) => ZIO.succeed(s"${imageName(local)}:$tag")
+        case (None     , None)      => resolveTag(local).map(tag => s"${imageName(local)}:$tag")
+    }
+
+    private def registry(local: LocalConfig): Task[String] = {
+      ZIO.fromOption(options.registry.orElse(local.build.flatMap(_.registry))).orElseFail {
+        new Exception(s"No registry configured. Add 'build { registry = \"...\" }' to ${local.root}/.oys or use --registry")
+      }
+    }
+
+    private def build(local: LocalConfig): Task[String] = {
+      val dockerfile = dir / "build" / "Dockerfile"
+      if(!dockerfile.exists) ZIO.succeed(s"No build/Dockerfile found in ${dir.canonicalPath}. Skipping.")
+      else
+        for
+          ref <- localRef(local)
+          _   <- printLine(s"Building ${BOLD}$ref${RESET} from ${dir.canonicalPath}/build/Dockerfile")
+          _   <- docker("build", "-t", ref, (dir / "build").pathAsString)
+        yield if(dry) "" else s"Successfully built ${BOLD}$ref${RESET}"
+    }
+
+    private def tag(local: LocalConfig): Task[(String, String)] = {
+      for
+        ref    <- localRef(local)
+        target <- registry(local).map(Naming.remote(ref, _))
+        _      <- docker("tag", ref, target)
+      yield (ref, target)
+    }
+
+    /** Tags before pushing, so 'oys docker push' alone is enough after a build */
+    private def push(local: LocalConfig): Task[String] = {
+      for
+        tagged      <- tag(local)
+        (_, target)  = tagged
+        _           <- printLine(s"Pushing ${BOLD}$target${RESET}")
+        _           <- docker("push", target)
+      yield if(dry) "" else s"Pushed ${BOLD}$target${RESET}"
+    }
 
     override def execute(global: GlobalConfig, local: LocalConfig): Task[String] = {
-
-      def buildImage: Task[String] = {
-
-        val dir        = File(".")
-        val dockerfile = dir / "build" / "Dockerfile"
-
-        def imageName: String = {
-          local.build.flatMap(_.image).getOrElse(dir.name)
-        }
-
-        def readVersion: Task[String] = {
-          val buildSbt = dir / "build.sbt"
-          for {
-            content <- ZIO.attempt(buildSbt.contentAsString)
-            version <- ZIO.fromOption {
-                         """version\s*:=\s*"([^"]+)"""".r
-                           .findFirstMatchIn(content)
-                           .map(_.group(1))
-                       }.orElseFail(new Exception("Could not parse version from build.sbt"))
-          } yield version
-        }
-
-        def resolveTag: Task[String] = {
-          for {
-            branch <- git.runCommand(options.debug.value)(dir, "git rev-parse --abbrev-ref HEAD").map(_.trim())
-            tag    <- branch match {
-                        case b if b.startsWith("release/") => ZIO.succeed(b.stripPrefix("release/"))
-                        case b if b.startsWith("hotfix/")  => ZIO.succeed(b.stripPrefix("hotfix/"))
-                        case b =>
-                          for {
-                            version <- readVersion
-                            hash    <- git.runCommand(options.debug.value)(dir, "git rev-parse --short HEAD").map(_.trim())
-                          } yield s"$version-$b-$hash"
-                      }
-          } yield tag
-        }
-
-        def runBuild(image: String, tag: String): Task[String] = {
-          val buildDir = dir / "build"
-          val cmd      = s"docker build -t $image:$tag ."
-          if (options.debug.value) println(s"Running: $cmd (from ${buildDir.canonicalPath})")
-          git.runCommand(options.debug.value)(buildDir, cmd)
-        }
-
-        if (!dockerfile.exists) {
-          ZIO.succeed(s"No build/Dockerfile found in ${dir.canonicalPath}. Skipping.")
-        } else {
-          for {
-            image  <- ZIO.succeed(imageName)
-            tag    <- resolveTag
-            _      <- ZIO.attempt(println(s"Building ${BOLD}$image:$tag${RESET} from ${dir.canonicalPath}/build/Dockerfile"))
-            result <- runBuild(image, tag)
-          } yield s"Successfully built ${BOLD}$image:$tag${RESET}"
-        }
-      }
-
-      if (options.build.value) buildImage
-      else ZIO.fail(new Exception("Please specify an action"))
+      action match
+        case DockerAction.Build => build(local)
+        case DockerAction.Tag   => tag(local).map { case (ref, target) => if(dry) "" else s"Tagged ${BOLD}$ref${RESET} as ${BOLD}$target${RESET}" }
+        case DockerAction.Push  => push(local)
     }
   }
 }
@@ -922,9 +991,22 @@ object app {
           cfg <- ZIO.attempt(ParserForClass[GitOptions].constructOrThrow(args))
         } yield GitCommand(cfg)
 
-        def docker = for {
-          cfg <- ZIO.attempt(ParserForClass[DockerOptions].constructOrThrow(args))
-        } yield DockerCommand(cfg)
+        // 'oys docker build|tag|push [ref]', and the original 'oys docker --build'
+        def docker = {
+          // mainargs 0.5 has no positional args on Scala 3: 'tag presto-api:v1' becomes 'tag --ref presto-api:v1'
+          def withRef(args: Seq[String]): Seq[String] = args match
+            case ref +: rest if !ref.startsWith("-") => Seq("--ref", ref) ++ rest
+            case _                                   => args
+
+          val (action, rest) = args.headOption.flatMap(DockerAction.parse) match
+            case Some(action) => (Some(action), withRef(args.drop(1)))
+            case None         => (None        , args)
+          for
+            cfg    <- ZIO.attempt(ParserForClass[DockerOptions].constructOrThrow(rest))
+            chosen <- ZIO.fromOption(action.orElse(Option.when(cfg.build.value)(DockerAction.Build)))
+                        .orElseFail(new Exception("Please specify an action: build, tag or push"))
+          yield DockerCommand(chosen, cfg)
+        }
 
         name match {
           case "project" => project
@@ -1049,6 +1131,8 @@ object oys extends ZIOAppDefault {
           ConfigLoader.layer,
           Oys.layer
         )
+        // a message is more useful than a fiber stack trace; --debug commands still print their own details
+        .catchAll(error => printLineError(s"${RED}${Option(error.getMessage).getOrElse(error.toString)}${RESET}").orDie *> exit(ExitCode.failure))
     } yield result
 }
 

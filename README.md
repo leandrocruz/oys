@@ -31,7 +31,8 @@ modules {
 
 # Optional: Docker build settings
 build {
-  image = "my-image-name"
+  image    = "my-image-name"                   # defaults to the module directory name
+  registry = "us.gcr.io/oystr-cloud-test"      # where 'oys docker tag/push' send images
 }
 
 # Optional: shell settings applied when you cd into the project (see "Shell" below)
@@ -145,18 +146,23 @@ Editing a `.oys` changes its hash, so it must be allowed again.
 
 ### Docker
 
-Build Docker images for a single module. The module must have a `build/Dockerfile`.
+Build, tag and push the Docker image of a module. Run from the module directory; `build` needs a `build/Dockerfile`.
 
 ```bash
-# Build from the module directory
-cd my-service
-oys docker --build
-
-# With debug output
-oys docker --build --debug
+oys docker build                        # same as the original 'oys docker --build'
+oys docker tag                          # tag the image 'build' produced as <registry>/<image>:<tag>
+oys docker push                         # tag, then push it
+oys docker push --tag v1.2.0            # tag/push <image>:v1.2.0, where <image> is this module's image
+oys docker push presto-api:v1.2.0       # tag/push a specific local image instead
+oys docker push --registry eu.gcr.io/x  # override build.registry
+oys docker push --dry-run               # print the docker commands without running them
+oys docker push --debug
 ```
 
-**Image naming:** Reads `build.image` from the local `.oys` file. Falls back to the directory name if not set.
+**Registry:** `build.registry` from the nearest `.oys`, so every module under a project shares its registry.
+This replaces shell helpers like `docker tag $1 us.gcr.io/oystr-cloud-test/$1` / `docker push ...`.
+
+**Image naming:** `build.image` from the nearest `.oys`, falling back to the directory name.
 
 **Tagging:**
 
@@ -166,4 +172,5 @@ oys docker --build --debug
 | `hotfix/v1.2.1` | `v1.2.1` |
 | Any other branch | `<version>-<branch>-<hash>` (e.g., `1.0.0-develop-a1b2c3`) |
 
-On non-release/hotfix branches, the version is read from `build.sbt`.
+On non-release/hotfix branches, the version is read from the nearest `build.sbt`, searching up to the project root
+(so sbt multi-module builds work). Use `--tag` to set the tag yourself.
