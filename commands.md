@@ -60,7 +60,7 @@ Works in any directory.
 
 | Command | What it does |
 |---|---|
-| `oys shell --init zsh\|bash` | Prints the hook. Add `eval "$(oys shell --init zsh)"` to `~/.zshrc`, after sdkman/jenv init |
+| `oys shell --init zsh\|bash` | Prints the hook. Add `eval "$(oys shell --init zsh)"` to `~/.zshrc`, after sdkman/jenv init and `compinit`. In zsh it also installs Tab completion for commands, options, `--init`/`--export` values and local docker images |
 | `oys shell --export zsh\|bash` | Called by the hook before every prompt and on every `cd`. Applies the `shell` section of the nearest `.oys`, or restores the previous values when you leave the project |
 | `oys shell --allow` | Trusts the nearest `.oys` (stored with the hash of its resolved `shell` section in `~/.oys_allowed`). Needed again only when `shell` changes, in the file or in one it includes |
 | `oys shell --deny` | Stops trusting it |

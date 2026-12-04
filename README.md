@@ -130,6 +130,10 @@ Add the hook to `~/.zshrc` (after sdkman/jenv init) or `~/.bashrc`:
 eval "$(oys shell --init zsh)"     # or bash
 ```
 
+In zsh this also installs Tab completion for commands, options (with descriptions), `--init`/`--export` values and,
+after `oys docker tag|push`, local image names. It needs `compinit` to run before this line. Options come from the
+parser itself; their descriptions are in `src/completion.scala` (a test fails if one is missing).
+
 Before every prompt and on every `cd`, the hook runs `oys shell --export zsh`, which finds the nearest `.oys`
 and prints the `export`/`unset` statements for its `shell` section:
 

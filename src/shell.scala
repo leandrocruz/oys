@@ -188,8 +188,11 @@ object shell {
       |fi
       |""".stripMargin
 
+    /** Only when compinit already ran (compdef exists): otherwise registering would fail at every shell start */
+    def zshCompletion: String = s"\nif (( $$+functions[compdef] )); then\n${completion.zsh}\nfi\n"
+
     def forShell(name: String): Task[String] = name match
-      case "zsh"  => ZIO.succeed(zsh)
+      case "zsh"  => ZIO.succeed(zsh + zshCompletion)
       case "bash" => ZIO.succeed(bash)
       case other  => ZIO.fail(new Exception(s"Unsupported shell '$other'. Use 'zsh' or 'bash'"))
   }

@@ -19,6 +19,9 @@
  - [Leandro] `oys git --ff` no longer checks out branches: it fetches origin, merges the checked out branch with
    `--ff-only` and moves the other one's ref only when it is a fast forward, so uncommitted work is never touched.
    Reports `ff`, `_`, `ahead`, `diverged` or `x`.
+ - [Leandro] zsh Tab completion, installed by `oys shell --init zsh` (when `compinit` already ran): commands, options with
+   descriptions, `--init`/`--export` values and local docker images after `oys docker tag|push`. Options are generated
+   from the parser definitions, so they can't drift.
  - [Leandro] Git operations (`--status`, `--fetch`, `--exec`, `--ff`) run every repo even when some fail. The table lists
    all repos with failures in red, followed by a summary per failed repo: path, git command, exit code and git's output.
    Exit code 1 when any repo failed. Single command failures also name the directory, command and git's first error line.
