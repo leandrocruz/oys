@@ -82,7 +82,9 @@ scala-cli --power package oys.scala -o oys -f --native-image -- --no-fallback
 
 ### Project
 
-Describe project configuration, showing included/excluded modules and whether they exist on disk.
+Describe everything the nearest `.oys` sets up and check it against the machine: modules (found/missing), docker image
+and registry, java version and the JDK it resolves to, gcloud configuration (account, project), env variables, trust
+and whether the shell hook applied it in the current shell.
 
 ```bash
 oys project --describe

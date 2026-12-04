@@ -7,7 +7,7 @@ On error every command prints a single red message and exits with code 1.
 
 | Command | What it does |
 |---|---|
-| `oys project --describe` | Project name and root, plus each included/excluded module and whether it exists on disk |
+| `oys project --describe` | Everything the nearest `.oys` sets up, checked against the machine: included/excluded modules (found or missing), docker image and registry, java version and the JDK it resolves to, gcloud configuration with its account and project, env variables, whether the `.oys` is allowed and whether the shell hook has applied it in the current shell. Problems are shown in red |
 
 ## `oys git`
 

@@ -12,6 +12,8 @@
    `--tag` to tag/push this module's image with a given tag (`oys docker push --tag v0.0.1`), `--registry` to override and
    `--dry-run`. The version for the derived tag is read from the nearest `build.sbt` up to the project root. `oys docker build` is an alias for `oys docker --build`, which still works.
    Docker now runs attached to the terminal, so build/push progress is visible.
+ - [Leandro] `oys project --describe` now shows the whole project setup: modules, docker image/registry, java (and the JDK
+   it resolves to), gcloud configuration (account/project), env variables, trust and shell hook status, with problems in red.
  - [Leandro] Errors are printed as a single red message with exit code 1 instead of a ZIO fiber stack trace.
  - [Leandro] ZIO 2.0.13 -> 2.1.27 and zio-config 4.0.0-RC16 -> 4.0.8 (4.1.x requires Scala 3.9).
  - [Leandro] Compiles with `-Wconf:msg=match may not be exhaustive:e`.
