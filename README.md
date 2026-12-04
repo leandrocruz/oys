@@ -33,7 +33,18 @@ modules {
 build {
   image = "my-image-name"
 }
+
+# Optional: shell settings applied when you cd into the project (see "Shell" below)
+shell {
+  java   = "24.0.1-graalce"        # sdkman candidate, jenv version, absolute path or java_home -v version
+  gcloud = "presto"                # gcloud configuration, exported as CLOUDSDK_ACTIVE_CONFIG_NAME
+  env {
+    GOOGLE_CLOUD_PROJECT = "oystr-presto-test"
+  }
+}
 ```
+
+All keys are optional, so a module can have a `.oys` with only a `shell` or `build` section.
 
 ## Build
 
@@ -46,6 +57,12 @@ build {
 
 ```bash
 scala-cli compile oys.scala
+```
+
+### Test
+
+```bash
+scala-cli test oys.scala oys.test.scala
 ```
 
 ### Fat JAR
@@ -93,6 +110,38 @@ oys git --exec "log --oneline -5"
 # Debug mode
 oys git --status --debug
 ```
+
+### Shell
+
+Changes the shell environment depending on the directory you are in, like sdkman's auto env or direnv.
+Add the hook to `~/.zshrc` (after sdkman/jenv init) or `~/.bashrc`:
+
+```bash
+eval "$(oys shell --init zsh)"     # or bash
+```
+
+Before every prompt and on every `cd`, the hook runs `oys shell --export zsh`, which finds the nearest `.oys`
+and prints the `export`/`unset` statements for its `shell` section:
+
+- `java` sets `JAVA_HOME` and puts `$JAVA_HOME/bin` first in `PATH`. It is looked up in
+  `$SDKMAN_DIR/candidates/java/<version>`, then `$JENV_ROOT/versions/<version>`, then `/usr/libexec/java_home -v <version>`.
+- `gcloud` sets `CLOUDSDK_ACTIVE_CONFIG_NAME`, which only affects the current shell
+  (unlike `gcloud config configurations activate`, which changes every terminal).
+- `env` exports the given variables. Entries here win over the ones derived from `java`/`gcloud`.
+
+The nearest `.oys` wins: settings are not merged with `.oys` files further up. When you leave the project (or enter
+one with a different `.oys`) the previous values are restored, so outside a project sdkman/jenv keep working as usual.
+Variables you change yourself while inside (e.g. `sdk use java 21`) are left alone when leaving.
+
+A `.oys` can change your `PATH`, so its shell settings are only applied after you trust it:
+
+```bash
+oys shell --allow     # trust the nearest .oys (stored with its sha256 in ~/.oys_allowed)
+oys shell --deny      # stop trusting it
+oys shell --status    # nearest .oys and what is currently applied
+```
+
+Editing a `.oys` changes its hash, so it must be allowed again.
 
 ### Docker
 

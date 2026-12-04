@@ -6,6 +6,7 @@
 //> using dep "dev.zio::zio-config-typesafe:4.0.0-RC16"
 //> using dep "dev.zio::zio-config-magnolia:4.0.0-RC16"
 //> using dep "org.eclipse.jgit:org.eclipse.jgit:6.5.0.202303070854-r"
+//> using options "-Wconf:msg=match may not be exhaustive:e"
 
 import zio.*
 import zio.Console.*
@@ -20,9 +21,21 @@ object domain {
 
   case class BuildConfig(image: Option[String] = None)
 
-  case class Modules(inclusions: Seq[String], exclusions: Seq[String])
+  case class Modules(inclusions: Seq[String] = Seq.empty, exclusions: Seq[String] = Seq.empty)
 
-  case class LocalConfig(name: String, root: String, modules: Modules, build: Option[BuildConfig] = None) {
+  case class ShellConfig (
+    java   : Option[String]              = None,
+    gcloud : Option[String]              = None,
+    env    : Option[Map[String, String]] = None
+  )
+
+  case class LocalConfig (
+    name    : String              = "",
+    root    : String              = "",
+    modules : Modules             = Modules(),
+    build   : Option[BuildConfig] = None,
+    shell   : Option[ShellConfig] = None
+  ) {
     def roots: Task[Seq[File]] = {
       ZIO.attempt {
         val exclusions = modules.exclusions.map(resolve)
@@ -455,6 +468,369 @@ object docker {
   }
 }
 
+object shell {
+
+  import domain.*
+  import cfg.*
+  import mainargs.*
+  import better.files.*
+  import File.*
+  import java.util.Base64
+  import java.security.MessageDigest
+  import java.nio.charset.StandardCharsets.UTF_8
+  import scala.util.Try
+
+  @main("shell options")
+  case class ShellOptions (
+    @arg(doc = "print the prompt hook for 'zsh' or 'bash'. Add 'eval \"$(oys shell --init zsh)\"' to ~/.zshrc")
+    init     : Option[String],
+
+    @arg(doc = "print the export/unset statements for the current directory (called by the hook)")
+    `export` : Option[String],
+
+    @arg(doc = "trust the nearest .oys so its shell settings are applied")
+    allow    : Flag,
+
+    @arg(doc = "stop trusting the nearest .oys")
+    deny     : Flag,
+
+    @arg(doc = "show the nearest .oys and the settings currently applied")
+    status   : Flag
+  )
+
+  enum Op {
+    case Export(key: String, value: String)
+    case Unset (key: String)
+  }
+
+  /** The .oys found for the current directory. The hash makes edits (and allow/deny) trigger a re-apply */
+  case class Target (
+    file    : String,
+    hash    : String,
+    allowed : Boolean
+  )
+
+  /** A variable set by oys and the value it had before, so it can be restored */
+  case class Applied (
+    value    : String,
+    original : Option[String]
+  )
+
+  /** What we want the shell to look like for a given .oys */
+  case class Desired (
+    path : Option[String]      = None,
+    vars : Map[String, String] = Map.empty
+  )
+
+  /** What oys changed in the shell. Kept in OYS_STATE, the only memory a hook has between prompts */
+  case class State (
+    target : Target,
+    path   : Option[String],
+    vars   : Map[String, Applied]
+  )
+
+  object State {
+
+    val Var = "OYS_STATE"
+
+    // url-safe base64 never contains ':', '!' or anything the shell cares about
+    private val encoder = Base64.getUrlEncoder.withoutPadding
+    private val decoder = Base64.getUrlDecoder
+    private val NoValue = "!"
+
+    private def enc(str: String): String = encoder.encodeToString(str.getBytes(UTF_8))
+    private def dec(str: String): String = new String(decoder.decode(str), UTF_8)
+
+    def encode(state: State): String = {
+      val target = Seq("t", enc(state.target.file), state.target.hash, state.target.allowed.toString).mkString(":")
+      val path   = state.path.map(entry => s"p:${enc(entry)}")
+      val vars   = state.vars.toSeq.sortBy(_._1).map {
+        case (key, Applied(value, original)) => Seq("v", enc(key), enc(value), original.map(enc).getOrElse(NoValue)).mkString(":")
+      }
+      enc((Seq(target) ++ path ++ vars).mkString("\n"))
+    }
+
+    def decode(str: String): Option[State] = Try {
+      val lines  = dec(str).split("\n").toSeq.map(_.split(":", -1).toSeq)
+      val target = lines.collectFirst { case Seq("t", file, hash, allowed) => Target(dec(file), hash, allowed.toBoolean) }.get
+      val path   = lines.collectFirst { case Seq("p", entry)               => dec(entry) }
+      val vars   = lines.collect      { case Seq("v", key, value, original) =>
+        dec(key) -> Applied(dec(value), if(original == NoValue) None else Some(dec(original)))
+      }
+      State(target, path, vars.toMap)
+    }.toOption
+  }
+
+  /** Pure part of the hook: given the environment, what was applied and what is wanted, which statements to emit */
+  object Plan {
+
+    def removeEntry(path: String, entry: String): String = {
+      val entries = path.split(":", -1).toSeq
+      entries.indexOf(entry) match
+        case -1  => path
+        case idx => entries.patch(idx, Nil, 1).mkString(":")
+    }
+
+    /** Undo what oys applied. Variables the user changed since (e.g. 'sdk use java ...') are left alone */
+    def revert(env: Map[String, String], state: State): (Map[String, String], Seq[Op]) = {
+      val (reverted, ops) = state.vars.toSeq.sortBy(_._1).foldLeft((env, Seq.empty[Op])) {
+        case ((env, ops), (key, Applied(value, original))) if env.get(key).contains(value) =>
+          original match
+            case Some(previous) => (env + (key -> previous), ops :+ Op.Export(key, previous))
+            case None           => (env - key              , ops :+ Op.Unset(key))
+        case (acc, _) => acc
+      }
+
+      val path = for
+        entry   <- state.path
+        current <- reverted.get("PATH")
+        updated  = removeEntry(current, entry)
+        if updated != current
+      yield updated
+
+      path match
+        case Some(updated) => (reverted + ("PATH" -> updated), ops :+ Op.Export("PATH", updated))
+        case None          => (reverted, ops)
+    }
+
+    def apply(env: Map[String, String], target: Target, desired: Desired): (Seq[Op], State) = {
+      val vars    = desired.vars.toSeq.sortBy(_._1)
+      val exports = vars.collect { case (key, value) if !env.get(key).contains(value) => Op.Export(key, value) }
+      val path    = desired.path.map(entry => Op.Export("PATH", env.get("PATH").fold(entry)(current => s"$entry:$current")))
+      val applied = vars.map { case (key, value) => key -> Applied(value, env.get(key)) }.toMap
+      (exports ++ path, State(target, desired.path, applied))
+    }
+
+    def transition(env: Map[String, String], current: Option[State], next: Option[(Target, Desired)]): Seq[Op] = {
+      val (base, reverted) = current.map(revert(env, _)).getOrElse((env, Seq.empty))
+      next match
+        case None =>
+          reverted ++ current.map(_ => Op.Unset(State.Var))
+        case Some((target, desired)) =>
+          val (applied, state) = apply(base, target, desired)
+          reverted ++ applied :+ Op.Export(State.Var, State.encode(state))
+    }
+
+    def quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    def render(ops: Seq[Op]): String = ops.map {
+      case Op.Export(key, value) => s"export $key=${quote(value)}"
+      case Op.Unset (key)        => s"unset $key"
+    }.mkString("\n")
+  }
+
+  object Hooks {
+
+    val zsh = """
+      |_oys_hook() {
+      |  trap -- '' SIGINT
+      |  eval "$(command oys shell --export zsh)"
+      |  trap - SIGINT
+      |}
+      |typeset -ag precmd_functions
+      |if (( ! ${precmd_functions[(I)_oys_hook]} )); then
+      |  precmd_functions=(_oys_hook $precmd_functions)
+      |fi
+      |typeset -ag chpwd_functions
+      |if (( ! ${chpwd_functions[(I)_oys_hook]} )); then
+      |  chpwd_functions=(_oys_hook $chpwd_functions)
+      |fi
+      |""".stripMargin
+
+    val bash = """
+      |_oys_hook() {
+      |  local previous_exit_status=$?
+      |  trap -- '' SIGINT
+      |  eval "$(command oys shell --export bash)"
+      |  trap - SIGINT
+      |  return $previous_exit_status
+      |}
+      |if [[ ";${PROMPT_COMMAND[*]:-};" != *";_oys_hook;"* ]]; then
+      |  PROMPT_COMMAND="_oys_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+      |fi
+      |""".stripMargin
+
+    def forShell(name: String): Task[String] = name match
+      case "zsh"  => ZIO.succeed(zsh)
+      case "bash" => ZIO.succeed(bash)
+      case other  => ZIO.fail(new Exception(s"Unsupported shell '$other'. Use 'zsh' or 'bash'"))
+  }
+
+  /** .oys files that may change the shell. Like 'direnv allow': a cloned repo must not be able to change PATH by itself */
+  object Trust {
+
+    def file: File = home / ".oys_allowed"
+
+    def hashOf(oys: File): String = {
+      MessageDigest.getInstance("SHA-256").digest(oys.byteArray).map("%02x".format(_)).mkString
+    }
+
+    def entries: Map[String, String] = {
+      if(!file.exists) Map.empty
+      else file.lines.toSeq.flatMap { line =>
+        line.split(" ", 2) match
+          case Array(hash, path) => Some(path -> hash)
+          case _                 => None
+      }.toMap
+    }
+
+    def save(entries: Map[String, String]): Unit = {
+      file.overwrite(entries.toSeq.sortBy(_._1).map { case (path, hash) => s"$hash $path\n" }.mkString)
+    }
+
+    def allow(oys: File): Unit = save(entries + (oys.pathAsString -> hashOf(oys)))
+    def deny (oys: File): Unit = save(entries - oys.pathAsString)
+  }
+
+  object Resolve {
+
+    private val ValidKey = "[A-Za-z_][A-Za-z0-9_]*".r
+    private val Reserved = Set("PATH", State.Var)
+
+    /** JAVA_HOME from an absolute path, an sdkman candidate, a jenv version or, on macOS, java_home -v */
+    def javaHome(version: String, env: Map[String, String]): Either[String, String] = {
+
+      def isJdk(dir: File): Boolean = (dir / "bin" / "java").isRegularFile
+
+      val sdkman = env.get("SDKMAN_DIR").map(File(_)).getOrElse(home / ".sdkman") / "candidates" / "java" / version
+      val jenv   = env.get("JENV_ROOT") .map(File(_)).getOrElse(home / ".jenv")   / "versions"   / version
+
+      def explicit = {
+        if     (version.startsWith("/"))  Some(File(version))
+        else if(version.startsWith("~/")) Some(home / version.drop(2))
+        else                              None
+      }
+
+      def macos = Try {
+        val process = new ProcessBuilder("/usr/libexec/java_home", "-v", version).redirectErrorStream(false).start()
+        val output  = new String(process.getInputStream.readAllBytes(), UTF_8).trim
+        if(process.waitFor() == 0 && output.nonEmpty) Some(File(output)) else None
+      }.toOption.flatten
+
+      explicit.orElse(Seq(sdkman, jenv).find(isJdk)).orElse(macos) match
+        case Some(dir) if isJdk(dir) => Right(dir.pathAsString)
+        case _                       => Left(s"java '$version' not found (looked in $sdkman, $jenv and java_home)")
+    }
+
+    def gcloudConfig(name: String, env: Map[String, String]): Either[String, String] = {
+      val dir = env.get("CLOUDSDK_CONFIG").map(File(_)).getOrElse(home / ".config" / "gcloud")
+      if((dir / "configurations" / s"config_$name").isRegularFile) Right(name)
+      else                                                         Left(s"gcloud configuration '$name' not found (see 'gcloud config configurations list')")
+    }
+
+    /** Explicit env entries win over the ones derived from java/gcloud */
+    def desired(config: ShellConfig, env: Map[String, String]): (Desired, Seq[String]) = {
+
+      val java   = config.java  .map(javaHome    (_, env))
+      val gcloud = config.gcloud.map(gcloudConfig(_, env))
+
+      val (vars, invalid) = config.env.getOrElse(Map.empty).partition { case (key, _) =>
+        ValidKey.matches(key) && !Reserved.contains(key)
+      }
+
+      val derived = Map.empty[String, String]
+        ++ java  .flatMap(_.toOption).map("JAVA_HOME"                   -> _)
+        ++ gcloud.flatMap(_.toOption).map("CLOUDSDK_ACTIVE_CONFIG_NAME" -> _)
+
+      val warnings = Seq(java, gcloud).flatten.flatMap(_.left.toOption) ++
+        invalid.keys.toSeq.sorted.map(key => s"ignoring env '$key': not a valid name or managed by oys")
+
+      val desired = Desired(
+        path = java.flatMap(_.toOption).map(home => s"$home/bin"),
+        vars = derived ++ vars
+      )
+
+      (desired, warnings)
+    }
+  }
+
+  case class ShellCommand(options: ShellOptions, loader: ConfigLoader) {
+
+    private def warn(message: String): UIO[Unit] = printLineError(s"oys: $message").orDie
+
+    private def target: Task[Option[(File, Target)]] = {
+      for
+        found   <- loader.find
+        trusted <- ZIO.attempt(Trust.entries)
+        result  <- ZIO.foreach(found) { file =>
+                     ZIO.attempt {
+                       val path = file.pathAsString
+                       val hash = Trust.hashOf(file)
+                       (file, Target(path, hash, trusted.get(path).contains(hash)))
+                     }
+                   }
+      yield result
+    }
+
+    private def desiredFor(file: File, target: Target, env: Map[String, String]): UIO[Desired] = {
+      loader.parse(file).either.flatMap {
+        case Left(error) =>
+          warn(s"invalid ${target.file}: ${Option(error.getMessage).getOrElse(error.toString).linesIterator.nextOption().getOrElse("")}").as(Desired())
+        case Right(local) =>
+          local.shell match
+            case None                       => ZIO.succeed(Desired())
+            case Some(_) if !target.allowed => warn(s"${target.file} has shell settings but is not allowed. Run 'oys shell --allow' to apply them").as(Desired())
+            case Some(config)               =>
+              val (desired, warnings) = Resolve.desired(config, env)
+              ZIO.foreachDiscard(warnings)(warn).as(desired)
+      }
+    }
+
+    private def exportFor(shellName: String): Task[String] = {
+      for
+        _       <- Hooks.forShell(shellName)
+        env     <- ZIO.attempt(sys.env)
+        current  = env.get(State.Var).flatMap(State.decode)
+        found   <- target
+        script  <- if(current.map(_.target) == found.map(_._2)) ZIO.succeed("") // nothing changed, the common case
+                   else
+                     for
+                       next <- ZIO.foreach(found) { case (file, t) => desiredFor(file, t, env).map(t -> _) }
+                     yield Plan.render(Plan.transition(env, current, next))
+      yield script
+    }
+
+    private def trust(fn: File => Unit, verb: String): Task[String] = {
+      for
+        found <- loader.find
+        file  <- ZIO.fromOption(found).orElseFail(new Exception("No .oys found in this directory or its parents"))
+        _     <- ZIO.attempt(fn(file))
+      yield s"$verb ${file.pathAsString}"
+    }
+
+    private def status: Task[String] = {
+      for
+        found   <- target
+        current <- ZIO.attempt(sys.env.get(State.Var).flatMap(State.decode))
+      yield {
+        val nearest = found match
+          case None         => "none"
+          case Some((_, t)) => s"${t.file} ${if(t.allowed) s"${GREEN}allowed${RESET}" else s"${RED}not allowed${RESET}"}"
+        val applied = current.toSeq.flatMap { state =>
+          state.vars.toSeq.sortBy(_._1).map { case (key, a) => s"  $key = ${a.value}" } ++
+          state.path.map(entry => s"  PATH += $entry")
+        }
+        val hook = if(sys.env.contains(State.Var) || found.isEmpty) "" else s"\n${YELLOW}hook not active? add 'eval \"$$(oys shell --init zsh)\"' to ~/.zshrc${RESET}"
+        s"""${BOLD}nearest .oys${RESET} : $nearest
+           |${BOLD}applied${RESET}      : ${if(applied.isEmpty) "nothing" else ""}
+           |${applied.mkString("\n")}$hook""".stripMargin.trim
+      }
+    }
+
+    def run: Task[String] = {
+      options match
+        case o if o.init.isDefined     => Hooks.forShell(o.init.get)
+        case o if o.`export`.isDefined =>
+          // never break the prompt: report the problem and leave the shell as it is
+          exportFor(o.`export`.get).catchAll(error => warn(Option(error.getMessage).getOrElse(error.toString)).as(""))
+        case o if o.allow.value        => trust(Trust.allow, "allowed")
+        case o if o.deny.value         => trust(Trust.deny , "denied")
+        case o if o.status.value       => status
+        case _                         => ZIO.fail(new Exception("Please specify an action: --init, --export, --allow, --deny or --status"))
+    }
+  }
+}
+
 object cfg {
 
   import domain.*
@@ -467,36 +843,44 @@ object cfg {
   object GlobalConfig {
     val layer = ZLayer {
       val file = home / ".oysconfig"
-      TypesafeConfigProvider
-      .fromHoconFile(file.toJava, enableCommaSeparatedValueAsList = true)
-      .load(deriveConfig[GlobalConfig])
+      // the shell hook runs on every prompt, so a missing global config must not be an error
+      if(file.exists)
+        TypesafeConfigProvider
+          .fromHoconFile(file.toJava, enableCommaSeparatedValueAsList = true)
+          .load(deriveConfig[GlobalConfig])
+      else
+        ZIO.succeed(domain.GlobalConfig(quiet = false))
     }
   }
 
   case class ConfigLoader(global: GlobalConfig) {
-    def load: Task[LocalConfig] = {
-      
-      def loadFrom(root: File): Task[File] = {
-        val file = root / ".oys"
-        if(file.exists) 
-          ZIO.succeed(file)
-        else 
-          root.parentOption match {
-            case Some(parent) => loadFrom(root.parent)
-            case None         => ZIO.fail(new Exception("Can't find project configuration. Please run this command from a project root"))
-          }
-      }
-      
-      def parse(file: File): Task[LocalConfig] = {
-        TypesafeConfigProvider
-          .fromHoconFile(file.toJava, enableCommaSeparatedValueAsList = true)
-          .load(deriveConfig[LocalConfig])
+
+    /** The nearest .oys, searching from the current directory up to the filesystem root */
+    def find: Task[Option[File]] = {
+
+      def findFrom(dir: File): Option[File] = {
+        val file = dir / ".oys"
+        if(file.isRegularFile) Some(file)
+        else                   dir.parentOption.flatMap(findFrom)
       }
 
-      for {
-        file   <- loadFrom(File("."))
+      ZIO.attempt(findFrom(File(".")))
+    }
+
+    def parse(file: File): Task[LocalConfig] = {
+      for
+        config <- TypesafeConfigProvider
+                    .fromHoconFile(file.toJava, enableCommaSeparatedValueAsList = true)
+                    .load(deriveConfig[LocalConfig])
+      yield config.copy(root = file.parent.toJava.getAbsolutePath())
+    }
+
+    def load: Task[LocalConfig] = {
+      for
+        found  <- find
+        file   <- ZIO.fromOption(found).orElseFail(new Exception("Can't find project configuration. Please run this command from a project root"))
         config <- parse(file)
-      } yield config.copy(root = file.parent.toJava.getAbsolutePath())
+      yield config
     }
   }
 
@@ -512,6 +896,7 @@ object app {
   import project.*
   import git.*
   import docker.*
+  import shell.*
   import mainargs.*
   import zio.Console.*
 
@@ -549,13 +934,27 @@ object app {
         }
       }
 
-      for {
-        local   <- loader.load
-        name    <- commandName(args)
-        command <- commandGiven(name, args.drop(1))
-        result  <- command.execute(global, local)
-        _       <- printLine(result)
-      } yield ()
+      def shellCommand(args: Seq[String]): Task[String] = {
+        for
+          cfg    <- ZIO.attempt(ParserForClass[ShellOptions].constructOrThrow(args))
+          result <- ShellCommand(cfg, loader).run
+        yield result
+      }
+
+      // 'shell' runs in any directory (it is called by the prompt hook), the others need a .oys
+      def projectCommand(name: String, args: Seq[String]): Task[String] = {
+        for
+          local   <- loader.load
+          command <- commandGiven(name, args)
+          result  <- command.execute(global, local)
+        yield result
+      }
+
+      for
+        name   <- commandName(args)
+        result <- if(name == "shell") shellCommand(args.drop(1)) else projectCommand(name, args.drop(1))
+        _      <- ZIO.when(result.nonEmpty)(printLine(result))
+      yield ()
     }
   }
 }
