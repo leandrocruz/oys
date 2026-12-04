@@ -95,7 +95,9 @@ oys project --describe
 
 ### Git
 
-Bulk git operations across all configured modules.
+Bulk git operations across all configured modules. A failing repo never stops the others: the table lists every
+repo, followed by a summary of the failures (repo, path, git command, exit code and git's output), and the exit code
+is 1 when any repo failed.
 
 ```bash
 # Status of all repos (branch, commit, tag, clean/dirty)

@@ -19,6 +19,9 @@
  - [Leandro] `oys git --ff` no longer checks out branches: it fetches origin, merges the checked out branch with
    `--ff-only` and moves the other one's ref only when it is a fast forward, so uncommitted work is never touched.
    Reports `ff`, `_`, `ahead`, `diverged` or `x`.
+ - [Leandro] Git operations (`--status`, `--fetch`, `--exec`, `--ff`) run every repo even when some fail. The table lists
+   all repos with failures in red, followed by a summary per failed repo: path, git command, exit code and git's output.
+   Exit code 1 when any repo failed. Single command failures also name the directory, command and git's first error line.
  - [Leandro] `oys git --exec` (and every git/docker command) keeps quoted arguments together, like a shell.
  - [Leandro] `.oys` files can `include "../.oys"` (exact file, relative to the including one; missing includes are errors).
  - [Leandro] Trust covers only the resolved `shell` section, so editing `build`/`modules` no longer needs `oys shell --allow`.

@@ -18,6 +18,9 @@ On error every command prints a single red message and exits with code 1.
 
 Runs on every module of the project (directories under the root + `modules.inclusions` − `modules.exclusions`), in parallel.
 
+A failing repo never stops the others: the table lists every repo (failures in red), followed by a summary of each
+failed repo with its path, the git command, the exit code and git's own output. The exit code is 1 when any repo failed.
+
 | Command | What it does |
 |---|---|
 | `oys git --status` | Commit, clean/dirty, branch, latest tag and name of each repo |

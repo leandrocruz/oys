@@ -47,6 +47,20 @@ object domain {
     }
   }
 
+  /** An external command that failed, with everything needed to tell which one, where and why */
+  case class CommandFailed (
+    dir      : String,
+    command  : String,
+    exitCode : Option[Int],
+    output   : String
+  ) extends Exception(
+    s"'$command' failed in $dir${exitCode.fold("")(code => s" (exit code $code)")}" +
+    output.linesIterator.map(_.trim).find(_.nonEmpty).fold("")(line => s": $line")
+  )
+
+  /** A multi-repo operation that finished with some failures. 'report' is its full output, failures summary included */
+  case class PartialFailure(report: String) extends Exception(report)
+
   trait Command {
     def execute(local: LocalConfig): Task[String]
   }

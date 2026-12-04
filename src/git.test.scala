@@ -96,3 +96,88 @@ class FastForwardSpec extends munit.FunSuite {
     tmp.delete()
   }
 }
+
+/** One repo with an unreachable origin among healthy ones: every repo is reported, failures are summarized at the end */
+class FailureReportSpec extends munit.FunSuite {
+
+  import domain.*
+  import zio.*
+
+  def sh(dir: File, cmd: String*): String = {
+    val all = Seq("git", "-c", "user.name=test", "-c", "user.email=test@test", "-c", "init.defaultBranch=master") ++ cmd
+    Process(all, dir.toJava).!!.trim
+  }
+
+  def plain(text: String) = text.replaceAll("\u001b\\[[0-9;]*m", "")
+
+  def git(root: File, args: String*): Either[Throwable, String] = {
+    val options = cli.parse("git" +: args).toOption.get.asInstanceOf[cli.Parsed.Git].options
+    Unsafe.unsafe { implicit unsafe =>
+      Runtime.default.unsafe.run(GitCommand(options).execute(LocalConfig(root = root.pathAsString)).either).getOrThrow()
+    }
+  }
+
+  def workspace(): (File, File) = {
+    val tmp    = File.newTemporaryDirectory()
+    val origin = (tmp / "origin.git").createDirectories()
+    val root   = (tmp / "workspace").createDirectories()
+    sh(origin, "init", "-q", "--bare")
+    for name <- Seq("alpha", "broken", "gamma") do
+      val repo = (root / name).createDirectories()
+      sh(repo, "init", "-q")
+      (repo / "file").overwrite(name)
+      sh(repo, "add", "file")
+      sh(repo, "commit", "-q", "-m", name)
+      sh(repo, "remote", "add", "origin", if(name == "broken") (tmp / "nowhere.git").pathAsString else origin.pathAsString)
+    (tmp, root)
+  }
+
+  def report(result: Either[Throwable, String]): String = result match
+    case Left(PartialFailure(report)) => plain(report)
+    case other                        => fail(s"expected a partial failure, got $other")
+
+  test("fetch: all repos in the table, only the broken one in the summary") {
+    val (tmp, root) = workspace()
+    val out = report(git(root, "--fetch"))
+    assert(out.contains("alpha") && out.contains("gamma"), out)
+    assert(out.contains("1 of 3 repositories failed"), out)
+    assert(out.contains("✗ broken"), out)
+    assert(out.contains("$ git fetch"), out)
+    assert(out.contains("exit code"), out)
+    assert(out.contains("nowhere.git"), out)                       // git's own message
+    val summary = out.substring(out.indexOf("repositories failed"))
+    assert(!summary.contains("alpha") && !summary.contains("gamma"), summary)
+    tmp.delete()
+  }
+
+  test("ff: the fetch error is reported with the repo, the other repos still run") {
+    val (tmp, root) = workspace()
+    val out = report(git(root, "--ff"))
+    assert(out.contains("fetch:error"), out)
+    assert(out.contains("✗ broken"), out)
+    assert(out.contains("$ git fetch origin"), out)
+    tmp.delete()
+  }
+
+  test("status: a repo that can't be read is shown as error, the others normally") {
+    val (tmp, root) = workspace()
+    (root / "broken" / ".git" / "HEAD").overwrite("garbage\n")    // makes every git command fail there
+    val out = report(git(root, "--status"))
+    assert(out.contains("alpha") && out.contains("gamma"), out)
+    assert(out.contains("error"), out)
+    assert(out.contains("✗ broken"), out)
+    tmp.delete()
+  }
+
+  test("everything fine: no summary, no failure") {
+    val (tmp, root) = workspace()
+    (root / "broken").delete()
+    assert(git(root, "--fetch").isRight)
+    tmp.delete()
+  }
+
+  test("a single failing command still says where and why in its message (used outside the multi-repo report)") {
+    val error = CommandFailed("/x/presto-api", "git fetch origin", Some(128), "\nfatal: could not read from remote\n")
+    assertEquals(error.getMessage, "'git fetch origin' failed in /x/presto-api (exit code 128): fatal: could not read from remote")
+  }
+}

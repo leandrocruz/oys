@@ -51,20 +51,26 @@ object git {
 
     override def execute(local: LocalConfig): Task[String] = {
       
-      def forall[T](fn: File => Task[T]) = {
+      /** Runs fn on every repo and keeps every outcome: one failing repo must not hide what happened to the others */
+      def forall[T](fn: File => Task[T]): Task[Seq[(File, Either[Throwable, T])]] = {
 
         def isGitRepo(dir: File): Boolean = (dir / ".git").exists
 
-        for {
+        for
           roots      <- local.roots
           candidates <- ZIO.attempt(roots.filter(isGitRepo))
-          repos      <- ZIO.foreachPar(candidates)(fn)
-        } yield repos
+          results    <- ZIO.foreachPar(candidates)(dir => fn(dir).either.map(dir -> _))
+        yield results.sortBy(_._1.name)
+      }
+
+      def failuresOf[T](results: Seq[(File, Either[Throwable, T])]): Seq[(File, Throwable)] = {
+        results.collect { case (dir, Left(error)) => dir -> error }
       }
 
       def fastForward: Task[String] = {
 
-        def ff(dir: File): Task[(File, String)] = {
+        /** The row for this repo and every error behind it */
+        def ff(dir: File): Task[(String, Seq[Throwable])] = {
 
           def succeeds(cmd: String): UIO[Boolean] = run(dir, cmd).as(true).orElseSucceed(false)
 
@@ -74,7 +80,7 @@ object git {
            * The checked out branch is merged (--ff-only, so it never creates a merge commit). Any other branch only has
            * its ref moved, so the working tree, and any uncommitted change in it, is never touched.
            */
-          def ffBranch(name: String, current: String): UIO[String] = {
+          def ffBranch(name: String, current: String): UIO[(String, Option[Throwable])] = {
             val result = for
               local    <- succeeds(s"git show-ref --verify --quiet refs/heads/$name")
               remote   <- succeeds(s"git show-ref --verify --quiet refs/remotes/origin/$name")
@@ -94,31 +100,38 @@ object git {
                             yield status
             yield status
 
-            result.orElseSucceed("error").map(status => s"$name:$status")
+            result.fold(error => (s"$name:error", Some(error)), status => (s"$name:$status", None))
           }
 
           for
-            fetched  <- succeeds("git fetch origin")
+            fetch    <- run(dir, "git fetch origin").either
             current  <- run(dir, "git rev-parse --abbrev-ref HEAD").map(_.trim())
             branches <- ZIO.foreach(Seq("master", "develop"))(ffBranch(_, current))
-          yield (dir, (if(fetched) branches else "fetch failed" +: branches).mkString(", "))
+            fetched   = if(fetch.isLeft) Seq("fetch:error") else Seq.empty
+          yield ((fetched ++ branches.map(_._1)).mkString(", "), fetch.left.toSeq ++ branches.flatMap(_._2))
         }
 
-        def toString(results: Seq[(File, String)]): String = {
-          def toRow(item: (File, String)): Row = {
-            Row(Seq(item._1.canonicalPath, item._2))
-          }
-
-          Table(
-            cols       = Seq(Column("DIRECTORY"), Column("FAST FORWARDED")),
-            rows       = results.sortBy(_._1.name).map(toRow),
-            renderCell = DefaultRender
-          ).render()
+        def render(row: Int, col: Column, value: String): Cell = {
+          val failed = value == "FAILED" || value.contains(":error")
+          if     (row == 0)                                Cell(value).colored(BOLD)
+          else if(col.name == "FAST FORWARDED" && failed) Cell(value).colored(RED)
+          else                                             Cell(value)
         }
 
-        for {
-          results <- forall(ff)
-        } yield toString(results) + s"\n\n${BLUE}ff: fast forwarded, _: up to date, x: no local or remote branch${RESET}"
+        for
+          results  <- forall(ff)
+          rows      = results.map {
+                        case (dir, Right((value, _))) => Row(Seq(dir.canonicalPath, value))
+                        case (dir, Left(_))           => Row(Seq(dir.canonicalPath, "FAILED"))
+                      }
+          failures  = results.flatMap {
+                        case (dir, Right((_, errors))) => errors.map(dir -> _)
+                        case (dir, Left(error))        => Seq(dir -> error)
+                      }
+          table     = Table(Seq(Column("DIRECTORY"), Column("FAST FORWARDED")), rows, render).render() +
+                      s"\n\n${BLUE}ff: fast forwarded, _: up to date, x: no local or remote branch${RESET}"
+          output   <- Failures.finish(table, failures, results.size)
+        yield output
       }
 
       def status: Task[String] = {
@@ -239,33 +252,33 @@ object git {
           } yield GitRepo(dir.name, dir, branch, commit, tag, last, if(changes.isEmpty()) "clean" else "dirty")
         }
 
-        for {
-          repos <- forall(gitInfo)
-        } yield toString(repos)
+        for
+          results <- forall(gitInfo)
+          repos    = results.map {
+                       case (_  , Right(repo)) => repo
+                       case (dir, Left(_))     => GitRepo(dir.name, dir, "", "", "", None, "error")
+                     }
+          output  <- Failures.finish(toString(repos), failuresOf(results), results.size)
+        yield output
       }
 
       def exec(cmd: String): Task[String] = {
-        
-        def execFrom(dir: File): Task[(File, String)] = {
-          for {
-            result <- run(dir, s"git $cmd").map(_.trim())
-          } yield (dir, result)
+
+        def render(row: Int, col: Column, value: String): Cell = {
+          if     (row == 0)                                  Cell(value).colored(BOLD)
+          else if(col.name == "RESULT" && value == "FAILED") Cell(value).colored(RED)
+          else                                               Cell(value)
         }
 
-        def toString(results: Seq[(File, String)]): String = {
-
-          def toRow(item: (File, String)): Row = Row(Seq(item._1.canonicalPath, if(item._2.isEmpty) "done" else item._2))
-          
-          s"Results for 'git $cmd'\n" + Table(
-            cols       = Seq(Column("DIRECTORY"), Column("RESULT")),
-            rows       = results.map(toRow),
-            renderCell = DefaultRender
-          ).render()
-        }
-        
-        for {
-          results <- forall(execFrom)
-        } yield toString(results)
+        for
+          results <- forall(dir => run(dir, s"git $cmd").map(_.trim()))
+          rows     = results.map {
+                       case (dir, Right(output)) => Row(Seq(dir.canonicalPath, if(output.isEmpty) "done" else output))
+                       case (dir, Left(_))       => Row(Seq(dir.canonicalPath, "FAILED"))
+                     }
+          table    = s"Results for 'git $cmd'\n" + Table(Seq(Column("DIRECTORY"), Column("RESULT")), rows, render).render()
+          output  <- Failures.finish(table, failuresOf(results), results.size)
+        yield output
       }
 
       if      ( options.status.value ) status
@@ -275,6 +288,33 @@ object git {
         case Some(cmd) => exec(cmd)
         case _         => ZIO.fail(new Exception("Please specify an action"))
       }
+    }
+  }
+
+  /** The summary printed after a multi-repo table: which repos failed, the command, its exit code and git's own output */
+  object Failures {
+
+    private def detail(error: Throwable): Seq[String] = error match
+      case CommandFailed(_, command, code, output) =>
+        Seq(s"${BOLD}$$ $command${RESET}${code.fold("")(c => s" ${RED}(exit code $c)${RESET}")}") ++
+          output.linesIterator.map(_.stripTrailing()).filter(_.nonEmpty).map(line => s"  $line")
+      case other =>
+        Option(other.getMessage).getOrElse(other.toString).linesIterator.toSeq
+
+    def summary(failures: Seq[(File, Throwable)], total: Int): String = {
+      val byRepo = failures.groupBy(_._1).toSeq.sortBy(_._1.name)
+      val header = s"${RED}${BOLD}${byRepo.size} of $total repositories failed${RESET}"
+      val blocks = byRepo.map { case (dir, errors) =>
+        val title = s"${RED}✗${RESET} ${BOLD}${dir.name}${RESET} ${BLUE}${dir.pathAsString}${RESET}"
+        (title +: errors.flatMap { case (_, error) => detail(error).map(line => s"    $line") }).mkString("\n")
+      }
+      (header +: blocks).mkString("\n\n")
+    }
+
+    /** The table alone when everything worked, otherwise a failure carrying the table and the summary (exit code 1) */
+    def finish(table: String, failures: Seq[(File, Throwable)], total: Int): Task[String] = {
+      if(failures.isEmpty) ZIO.succeed(table)
+      else                 ZIO.fail(PartialFailure(s"$table\n\n${summary(failures, total)}"))
     }
   }
 
@@ -328,7 +368,7 @@ object git {
 
     Try(Process(args, dir.toJava) !< logger) match
       case Success(0)     => ZIO.succeed(sb.toString())
-      case Success(code)  => ZIO.fail(new Exception(s"Error running command '$cmd' at '$dir' ($code): ${sb.toString()}"))
-      case Failure(error) => ZIO.fail(new Exception(s"Error running command '$cmd' at '$dir'", error))
+      case Success(code)  => ZIO.fail(CommandFailed(dir.pathAsString, cmd, Some(code), sb.toString()))
+      case Failure(error) => ZIO.fail(CommandFailed(dir.pathAsString, cmd, None, Option(error.getMessage).getOrElse(error.toString)))
   }
 }

@@ -138,6 +138,9 @@ object oys extends ZIOAppDefault {
           Oys.layer
         )
         // a message is more useful than a fiber stack trace; --debug commands still print their own details
-        .catchAll(error => printLineError(s"${RED}${Option(error.getMessage).getOrElse(error.toString)}${RESET}").orDie *> exit(ExitCode.failure))
+        .catchAll {
+          case domain.PartialFailure(report) => printLine(report).orDie *> exit(ExitCode.failure)
+          case error                         => printLineError(s"${RED}${Option(error.getMessage).getOrElse(error.toString)}${RESET}").orDie *> exit(ExitCode.failure)
+        }
     yield result
 }
