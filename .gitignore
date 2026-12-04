@@ -2,6 +2,8 @@
 .metals
 .scala-build
 .vscode
+.idea
+.java-version
 oys.jar
 oys
 oys.build_artifacts.txt
