@@ -16,4 +16,19 @@
    it resolves to), gcloud configuration (account/project), env variables, trust and shell hook status, with problems in red.
  - [Leandro] Errors are printed as a single red message with exit code 1 instead of a ZIO fiber stack trace.
  - [Leandro] ZIO 2.0.13 -> 2.1.27 and zio-config 4.0.0-RC16 -> 4.0.8 (4.1.x requires Scala 3.9).
+ - [Leandro] `oys git --ff` no longer checks out branches: it fetches origin, merges the checked out branch with
+   `--ff-only` and moves the other one's ref only when it is a fast forward, so uncommitted work is never touched.
+   Reports `ff`, `_`, `ahead`, `diverged` or `x`.
+ - [Leandro] `oys git --exec` (and every git/docker command) keeps quoted arguments together, like a shell.
+ - [Leandro] `.oys` files can `include "../.oys"` (exact file, relative to the including one; missing includes are errors).
+ - [Leandro] Trust covers only the resolved `shell` section, so editing `build`/`modules` no longer needs `oys shell --allow`.
+   Entries stored by older versions keep working while the file is unchanged.
+ - [Leandro] The hook exports `OYS_PROJECT` for prompts.
+ - [Leandro] `oys docker tag/push` check that the local image exists first.
+ - [Leandro] Fixed `.oys` files without a `shell` section being reported as having unapproved shell settings.
+ - [Leandro] `oys --version` and `./install.sh`, which builds the native binary with commit/branch/date and installs it.
+   `oys` alone prints the usage.
+ - [Leandro] Sources split into `src/` (one file per command); build with `scala-cli ... src`. Removed the unused
+   `~/.oysconfig` (`quiet`), the commented out test and the deprecated syntax warnings. Command line parsing, includes,
+   trust and `--ff` (against real git repositories) are now tested.
  - [Leandro] Compiles with `-Wconf:msg=match may not be exhaustive:e`.

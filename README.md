@@ -4,17 +4,7 @@ A command-line tool for managing multiple Git repositories and building Docker i
 
 ## Configuration
 
-Oys uses two configuration files in HOCON format:
-
-### Global config (`~/.oysconfig`)
-
-```hocon
-quiet = false
-```
-
-### Project config (`.oys`)
-
-Place a `.oys` file at your project root. Oys searches up the directory tree to find it.
+Place a `.oys` file (HOCON) at your project root. Oys searches up the directory tree to find it.
 
 ```hocon
 name = "my-project"
@@ -47,35 +37,48 @@ shell {
 
 All keys are optional, so a module can have a `.oys` with only a `shell` or `build` section.
 
+The nearest `.oys` wins: it is not merged with `.oys` files further up, unless it includes one. Includes are
+relative to the including file, and a missing include is an error:
+
+```hocon
+include "../.oys"                  # everything from the parent: shell, build, modules...
+name = "vault"
+build { registry = "southamerica-east1-docker.pkg.dev/oystr-presto-test/docker-default" }   # ...overriding what differs
+```
+
+Included `modules.inclusions` are resolved against the including project's root, so override `modules` when that
+isn't what you want.
+
 ## Build
+
+Sources are in `src/`, one file per command (`git.scala`, `docker.scala`, `shell.scala`, ...), with the `//> using`
+directives in `src/project.scala` and tests in `src/*.test.scala`.
 
 ### Prerequisites
 
 - [Scala CLI](https://scala-cli.virtuslab.org/)
 - [GraalVM](https://www.graalvm.org/) (for native binary)
 
-### Compile (JVM)
+### Install
 
 ```bash
-scala-cli compile oys.scala
+./install.sh                     # native binary with version info, installed at ~/bin/oys
+OYS_BIN=/usr/local/bin ./install.sh
+oys --version                    # oys 8103a83 (feature/shell-env, built 2026-12-04 18:28); '-dirty' for uncommitted changes
 ```
 
-### Test
+### Compile, test, IDE
 
 ```bash
-scala-cli test oys.scala oys.test.scala
+scala-cli compile src
+scala-cli test src
+scala-cli setup-ide src          # Metals / IntelliJ
 ```
 
 ### Fat JAR
 
 ```bash
-scala-cli --power package --assembly oys.scala -f
-```
-
-### Native binary
-
-```bash
-scala-cli --power package oys.scala -o oys -f --native-image -- --no-fallback
+scala-cli --power package --assembly src -o oys.jar -f
 ```
 
 ## Commands
@@ -101,14 +104,16 @@ oys git --status
 # Full status with date, author and last commit message
 oys git --status --full
 
-# Fast-forward master and develop branches on all repos
+# Fetch origin and fast-forward master and develop on all repos, without checking anything out:
+# the checked out branch is merged with --ff-only, the other one only has its ref moved, so uncommitted
+# work is never touched. Shows ff (fast forwarded), _ (up to date), ahead, diverged or x (missing)
 oys git --ff
 
 # Fetch all repos
 oys git --fetch
 
-# Run an arbitrary git command on all repos
-oys git --exec "log --oneline -5"
+# Run an arbitrary git command on all repos (quotes are kept, like in a shell)
+oys git --exec "log -1 --format='%h %an'"
 
 # Debug mode
 oys git --status --debug
@@ -132,8 +137,11 @@ and prints the `export`/`unset` statements for its `shell` section:
   (unlike `gcloud config configurations activate`, which changes every terminal).
 - `env` exports the given variables. Entries here win over the ones derived from `java`/`gcloud`.
 
-The nearest `.oys` wins: settings are not merged with `.oys` files further up. When you leave the project (or enter
-one with a different `.oys`) the previous values are restored, so outside a project sdkman/jenv keep working as usual.
+The hook also exports `OYS_PROJECT` (`name` from the `.oys`, or its directory name) for your prompt, e.g.
+`RPROMPT='${OYS_PROJECT:+[$OYS_PROJECT]}'`.
+
+The nearest `.oys` wins (see includes above). When you leave the project (or enter one with a different `.oys`) the
+previous values are restored, so outside a project sdkman/jenv keep working as usual.
 Variables you change yourself while inside (e.g. `sdk use java 21`) are left alone when leaving.
 
 A `.oys` can change your `PATH`, so its shell settings are only applied after you trust it:
@@ -144,7 +152,8 @@ oys shell --deny      # stop trusting it
 oys shell --status    # nearest .oys and what is currently applied
 ```
 
-Editing a `.oys` changes its hash, so it must be allowed again.
+Only the resolved `shell` section is hashed: editing `build` or `modules` keeps the file trusted, while changing
+`shell` (in the file or in one it includes) requires `oys shell --allow` again.
 
 ### Docker
 
@@ -160,6 +169,8 @@ oys docker push --registry eu.gcr.io/x  # override build.registry
 oys docker push --dry-run               # print the docker commands without running them
 oys docker push --debug
 ```
+
+`tag` and `push` check that the local image exists before doing anything.
 
 **Registry:** `build.registry` from the nearest `.oys`, so every module under a project shares its registry.
 This replaces shell helpers like `docker tag $1 us.gcr.io/oystr-cloud-test/$1` / `docker push ...`.
